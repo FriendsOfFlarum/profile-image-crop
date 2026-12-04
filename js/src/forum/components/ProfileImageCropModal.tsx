@@ -3,6 +3,8 @@ import app from 'flarum/forum/app';
 import Modal, { IInternalModalAttrs } from 'flarum/common/components/Modal';
 import Button from 'flarum/common/components/Button';
 import LoadingIndicator from 'flarum/common/components/LoadingIndicator';
+import RequestError from 'flarum/common/utils/RequestError';
+import extractText from 'flarum/common/utils/extractText';
 
 import Cropper from 'cropperjs';
 
@@ -33,8 +35,22 @@ const MAX_SIZE = 512;
  */
 const MIN_SIZE = 300;
 
+/**
+ * How far, in canvas pixels, the selection may overhang the image before it is
+ * pulled back. Absorbs the cropper rounding positions to whole pixels.
+ */
+const TOLERANCE = 1;
+
+interface Rect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface IProfileImageCropModalAttrs extends IInternalModalAttrs {
   file: File;
+  flattensAnimation: boolean;
   upload: (file: File) => Promise<void>;
 }
 
@@ -45,12 +61,21 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
 
   image: string | null = null;
   ready = false;
+  failed = false;
   cropper: Cropper | null = null;
+  tooSmall = false;
 
   /**
-   * The shorter edge of the source image, in its own pixels.
+   * The source image's dimensions, in its own pixels.
    */
-  sourceSize = 0;
+  naturalWidth = 0;
+  naturalHeight = 0;
+
+  /**
+   * Whether the selection and image are kept inside each other. Off while we
+   * lay them out ourselves, since they briefly disagree mid-layout.
+   */
+  protected constrained = false;
 
   className() {
     return 'FofProfileImageCropModal Modal--small';
@@ -63,33 +88,38 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
   oninit(vnode: Mithril.Vnode<IProfileImageCropModalAttrs, this>) {
     super.oninit(vnode);
 
-    const reader = new FileReader();
+    this.image = URL.createObjectURL(this.attrs.file);
+  }
 
-    reader.addEventListener('load', () => {
-      this.image = reader.result as string;
-      m.redraw();
-    });
-
-    reader.readAsDataURL(this.attrs.file);
+  onready() {
+    // The cropper measures its canvas on screen, so a layout done while the
+    // modal was still scaled by its opening animation is off; redo it now.
+    this.layout();
   }
 
   onremove(vnode: Mithril.VnodeDOM<IProfileImageCropModalAttrs, this>) {
     super.onremove(vnode);
 
     this.destroyCropper();
+
+    if (this.image) URL.revokeObjectURL(this.image);
   }
 
   content() {
     return (
       <div className="Modal-body">
         <div className="Image-container">
-          {!this.ready && <LoadingIndicator size="tiny" />}
-          {this.image && <img src={this.image} data-ready={!!this.ready} onload={this.loadPicker.bind(this)} />}
+          {!this.ready && !this.failed && <LoadingIndicator size="tiny" />}
+          {this.image && !this.failed && (
+            <img src={this.image} data-ready={!!this.ready} onload={this.loadPicker.bind(this)} onerror={this.loadFailed.bind(this)} />
+          )}
         </div>
 
         <br />
 
-        {this.cropTooSmall() && (
+        {this.attrs.flattensAnimation && <p className="helpText">{app.translator.trans('fof-profile-image-crop.forum.modal.animation_flattened')}</p>}
+
+        {this.tooSmall && (
           <p className="helpText FofProfileImageCropModal-sizeWarning">
             {app.translator.trans('fof-profile-image-crop.forum.modal.crop_too_small', { size: MIN_SIZE })}
           </p>
@@ -113,7 +143,7 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
               e.stopPropagation();
               this.upload();
             }}
-            disabled={!this.ready || this.cropTooSmall()}
+            disabled={!this.ready || this.tooSmall}
           >
             {app.translator.trans(`fof-profile-image-crop.forum.modal.${this.cropper ? 'submit_crop' : 'submit'}_button`)}
           </Button>
@@ -136,12 +166,14 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
 
     // Read the source dimensions here, while we still have the original <img>:
     // cropper replaces it with its own element on initialisation.
-    this.sourceSize = Math.min(target.naturalWidth, target.naturalHeight);
+    this.naturalWidth = target.naturalWidth;
+    this.naturalHeight = target.naturalHeight;
 
     this.cropper = new Cropper(target, {
       container: target.parentElement!,
     });
 
+    const image = this.cropper.getCropperImage();
     const selection = this.cropper.getCropperSelection();
 
     if (selection) {
@@ -149,18 +181,144 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
       selection.movable = true;
       selection.resizable = true;
 
-      // Refreshes the size gate under the image as the selection changes.
-      // Strictly read-only: this listener must never write back to the
-      // cropper or cancel its events.
-      selection.addEventListener('change', () => m.redraw());
+      selection.addEventListener('change', (event) => this.constrainSelection(event as CustomEvent<Rect>));
     }
 
-    // Zooming or panning the image changes how many source pixels the
-    // selection covers without any selection `change` firing, so refresh the
-    // gate on transform changes too. Read-only, like the listener above.
-    this.cropper.getCropperImage()?.addEventListener('transform', () => m.redraw());
+    if (image) {
+      // Keeping the selection inside the image relies on the image staying an
+      // upright rectangle.
+      image.rotatable = false;
+      image.skewable = false;
+
+      image.addEventListener('transform', (event) => this.constrainImage(event as CustomEvent<{ matrix: number[] }>));
+      image.$ready().then(() => this.layout());
+    }
 
     m.redraw();
+  }
+
+  loadFailed() {
+    this.failed = true;
+    this.alertAttrs = {
+      type: 'error',
+      content: app.translator.trans('fof-profile-image-crop.forum.modal.error.unreadable_image'),
+    };
+
+    m.redraw();
+  }
+
+  /**
+   * Fit the image to the canvas and select the largest square in its centre.
+   */
+  protected layout() {
+    const image = this.cropper?.getCropperImage();
+    const selection = this.cropper?.getCropperSelection();
+
+    if (!image || !selection || !this.naturalWidth) return;
+
+    this.constrained = false;
+
+    image.$center('contain');
+
+    const bounds = this.imageBounds(image.$getTransform());
+    const side = Math.floor(Math.min(bounds.width, bounds.height));
+
+    selection.$change(bounds.x + (bounds.width - side) / 2, bounds.y + (bounds.height - side) / 2, side, side);
+
+    this.constrained = true;
+    this.refreshSize();
+  }
+
+  /**
+   * The image's rectangle in canvas coordinates under a transform matrix.
+   * The transform's origin is the image's centre.
+   */
+  protected imageBounds([a, , , d, e, f]: number[]): Rect {
+    const { naturalWidth: width, naturalHeight: height } = this;
+
+    return {
+      x: e + (width - a * width) / 2,
+      y: f + (height - d * height) / 2,
+      width: a * width,
+      height: d * height,
+    };
+  }
+
+  /**
+   * Keep the selection inside the image, so the crop never includes the
+   * transparent space around it.
+   */
+  protected constrainSelection(event: CustomEvent<Rect>) {
+    const image = this.cropper?.getCropperImage();
+    const selection = this.cropper?.getCropperSelection();
+
+    if (this.constrained && image && selection) {
+      const bounds = this.imageBounds(image.$getTransform());
+
+      if (!contains(bounds, event.detail)) {
+        event.preventDefault();
+
+        const side = Math.floor(Math.min(event.detail.width, event.detail.height, bounds.width, bounds.height));
+
+        selection.$change(
+          clamp(event.detail.x, bounds.x, bounds.x + bounds.width - side),
+          clamp(event.detail.y, bounds.y, bounds.y + bounds.height - side),
+          side,
+          side
+        );
+
+        return;
+      }
+    }
+
+    this.refreshSize();
+  }
+
+  /**
+   * Keep the image covering the selection when it is zoomed or moved.
+   */
+  protected constrainImage(event: CustomEvent<{ matrix: number[] }>) {
+    const image = this.cropper?.getCropperImage();
+    const selection = this.cropper?.getCropperSelection();
+
+    if (this.constrained && image && selection) {
+      const [a, , , , e, f] = event.detail.matrix;
+      const target = { x: selection.x, y: selection.y, width: selection.width, height: selection.height };
+
+      if (!contains(this.imageBounds(event.detail.matrix), target)) {
+        event.preventDefault();
+
+        const { naturalWidth: width, naturalHeight: height } = this;
+        const scale = Math.max(a, target.width / width, target.height / height);
+
+        // The transform scales around the image's centre, which the proposed
+        // matrix places at (e + width / 2, f + height / 2).
+        const left = clamp(e + width / 2 - (scale * width) / 2, target.x + target.width - scale * width, target.x);
+        const top = clamp(f + height / 2 - (scale * height) / 2, target.y + target.height - scale * height, target.y);
+
+        image.$setTransform([scale, 0, 0, scale, left - (width - scale * width) / 2, top - (height - scale * height) / 2]);
+
+        return;
+      }
+    }
+
+    this.refreshSize();
+  }
+
+  /**
+   * Update the size gate under the image, redrawing only when it flips.
+   */
+  protected refreshSize() {
+    // Change and transform events fire before the cropper applies the new
+    // values, so read them once it has.
+    queueMicrotask(() => {
+      const tooSmall = this.cropTooSmall();
+
+      if (tooSmall !== this.tooSmall) {
+        this.tooSmall = tooSmall;
+        m.redraw();
+      }
+    });
   }
 
   /**
@@ -174,15 +332,11 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
    */
   cropSize(): number | null {
     const selection = this.cropper?.getCropperSelection();
-    const image = this.cropper?.getCropperImage() as
-      | (NonNullable<ReturnType<Cropper['getCropperImage']>> & { $getTransform?: () => number[] })
-      | null;
+    const image = this.cropper?.getCropperImage();
 
-    if (!selection || !image || !selection.width || !selection.height || !this.sourceSize) return null;
+    if (!selection || !image || !selection.width || !selection.height || !this.naturalWidth) return null;
 
-    // `$getTransform` is a private API; fall back to comparing the rendered
-    // and natural widths if it ever disappears.
-    const scale = image.$getTransform?.()[0] ?? image.getBoundingClientRect().width / this.sourceSize;
+    const scale = image.$getTransform()[0];
 
     if (!scale || !isFinite(scale) || scale <= 0) return null;
 
@@ -195,7 +349,7 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
    * better crop is actually possible.
    */
   cropTooSmall(): boolean {
-    if (!this.cropper || this.sourceSize < MIN_SIZE) return false;
+    if (!this.cropper || Math.min(this.naturalWidth, this.naturalHeight) < MIN_SIZE) return false;
 
     const size = this.cropSize();
 
@@ -204,6 +358,7 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
 
   disableCrop() {
     this.destroyCropper();
+    this.tooSmall = false;
 
     m.redraw();
   }
@@ -220,9 +375,8 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
 
     this.loading = true;
 
-    // Without a cropper — either the user disabled cropping, or the image is
-    // animated — the original file is uploaded untouched, letting core resize
-    // and encode it.
+    // Without a cropper the user disabled cropping, so the original file is
+    // uploaded untouched, letting core resize and encode it.
     if (!this.cropper) {
       return this.submitFile(this.attrs.file);
     }
@@ -254,8 +408,9 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
   async canvasToFile(canvas: HTMLCanvasElement, type = 'image/webp'): Promise<File> {
     const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, type));
 
+    // Browsers that block canvas reads as fingerprinting hand back no blob.
     if (!blob) {
-      throw new Error('Failed to encode the cropped image.');
+      throw new Error(extractText(app.translator.trans('fof-profile-image-crop.forum.modal.error.get_image_data')));
     }
 
     const extension = (blob.type || type).split('/')[1];
@@ -275,11 +430,28 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
   protected showError(error: unknown) {
     this.loaded();
 
-    this.alertAttrs = {
-      type: 'error',
-      content: (error as Error)?.message || String(error),
-    };
+    if (error instanceof RequestError && error.alert) {
+      this.alertAttrs = { ...error.alert };
+    } else {
+      this.alertAttrs = {
+        type: 'error',
+        content: (error instanceof Error && error.message) || app.translator.trans('fof-profile-image-crop.forum.modal.error.generic_resize'),
+      };
+    }
 
     m.redraw();
   }
+}
+
+function contains(outer: Rect, inner: Rect): boolean {
+  return (
+    inner.x >= outer.x - TOLERANCE &&
+    inner.y >= outer.y - TOLERANCE &&
+    inner.x + inner.width <= outer.x + outer.width + TOLERANCE &&
+    inner.y + inner.height <= outer.y + outer.height + TOLERANCE
+  );
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), max);
 }
