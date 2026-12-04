@@ -10,6 +10,8 @@
   cropper-canvas {
     min-height: 200px;
     height: 320px;
+    /* cropperjs positions its elements from the left edge, so RTL flow offsets them */
+    direction: ltr;
   }
 
   .Modal-buttons {
