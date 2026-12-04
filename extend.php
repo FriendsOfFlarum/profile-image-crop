@@ -11,6 +11,7 @@
 
 namespace FoF\ProfileImageCrop;
 
+use Flarum\Api\Resource\ForumResource;
 use Flarum\Extend;
 
 return [
@@ -20,4 +21,7 @@ return [
         ->css(__DIR__.'/resources/less/forum.less'),
 
     new Extend\Locales(__DIR__.'/resources/locale'),
+
+    (new Extend\ApiResource(ForumResource::class))
+        ->fields(Api\ForumResourceFields::class),
 ];
