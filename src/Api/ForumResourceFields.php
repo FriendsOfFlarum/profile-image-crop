@@ -29,8 +29,8 @@ class ForumResourceFields
             // Core rejects animated WebP on GD, so the crop modal flattens it to
             // a still image there instead of uploading it untouched.
             Schema\Boolean::make('fofProfileImageCropKeepsAnimatedWebp')
-                ->visible(fn (object $model, Context $context) => ! $context->getActor()->isGuest())
-                ->get(fn () => ! $this->imageManager->driver() instanceof GdDriver),
+                ->visible(fn (object $model, Context $context) => !$context->getActor()->isGuest())
+                ->get(fn () => !$this->imageManager->driver() instanceof GdDriver),
         ];
     }
 }
