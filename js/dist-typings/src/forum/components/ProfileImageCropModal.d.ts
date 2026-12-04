@@ -1,9 +1,16 @@
 import Modal, { IInternalModalAttrs } from 'flarum/common/components/Modal';
 import Cropper from 'cropperjs';
 import type Mithril from 'mithril';
+interface Rect {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+}
 export interface IProfileImageCropModalAttrs extends IInternalModalAttrs {
     file: File;
-    upload: (file: File) => Promise<void>;
+    flattensAnimation: boolean;
+    upload: (file: File, modalIsOpen: () => boolean) => Promise<void>;
 }
 export default class ProfileImageCropModal extends Modal<IProfileImageCropModalAttrs> {
     static isDismissibleViaCloseButton: boolean;
@@ -11,17 +18,51 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
     static isDismissibleViaBackdropClick: boolean;
     image: string | null;
     ready: boolean;
+    failed: boolean;
     cropper: Cropper | null;
+    tooSmall: boolean;
+    naturalWidth: number;
+    naturalHeight: number;
     /**
-     * The shorter edge of the source image, in its own pixels.
+     * Whether the selection and image are kept inside each other. Off while we
+     * lay them out ourselves, since they briefly disagree mid-layout.
      */
-    sourceSize: number;
+    protected constrained: boolean;
+    /**
+     * Whether the last layout was measured while the modal was still scaled by
+     * its opening animation, which throws the cropper's measurements off.
+     */
+    protected laidOutMidAnimation: boolean;
+    protected removed: boolean;
+    protected closing: boolean;
+    /**
+     * The cropper handle being dragged, e.g. `se-resize` or `move`.
+     */
+    protected action: string | null;
     className(): string;
     title(): string | any[];
     oninit(vnode: Mithril.Vnode<IProfileImageCropModalAttrs, this>): void;
+    onready(): void;
+    hide(): void;
     onremove(vnode: Mithril.VnodeDOM<IProfileImageCropModalAttrs, this>): void;
     content(): JSX.Element;
     loadPicker(evt: Event): void;
+    loadFailed(): void;
+    protected layout(): void;
+    /**
+     * The image's rectangle in canvas coordinates. The transform's origin is the
+     * image's centre.
+     */
+    protected imageBounds([a, , , d, e, f]: number[]): Rect;
+    /**
+     * Keep the selection inside the image, so the crop doesn't include the
+     * transparent space around it.
+     */
+    protected constrainSelection(event: CustomEvent<Rect>): void;
+    protected constrainImage(event: CustomEvent<{
+        matrix: number[];
+    }>): void;
+    protected refreshSize(): void;
     /**
      * The current crop size in source-image pixels (shorter edge), or null if
      * it can't be determined.
@@ -38,6 +79,7 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
      * better crop is actually possible.
      */
     cropTooSmall(): boolean;
+    canUploadOriginal(): boolean;
     disableCrop(): void;
     protected destroyCropper(): void;
     upload(): Promise<void>;
@@ -48,3 +90,4 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
     submitFile(file: File): Promise<void>;
     protected showError(error: unknown): void;
 }
+export {};
