@@ -1,15 +1,13 @@
 /**
- * Whether a file is a GIF, which is uploaded as-is rather than cropped:
- * drawing it onto a canvas would flatten an animation to a single frame,
- * whereas core keeps it by encoding to GIF on both image drivers.
+ * GIFs are uploaded as-is: a canvas would flatten an animation to one frame,
+ * whereas core keeps it on both image drivers.
  */
 export function isGif(file: File): boolean {
   return file.type === 'image/gif';
 }
 
 /**
- * Whether a file is an animated WebP: one with an extended (VP8X) header
- * whose animation flag is set. This matches core's own check.
+ * Must agree with core's `AbstractImageValidator::isAnimatedWebp()`.
  *
  * @see https://developers.google.com/speed/webp/docs/riff_container#extended_file_format
  */

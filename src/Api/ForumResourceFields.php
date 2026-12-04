@@ -13,7 +13,7 @@ namespace FoF\ProfileImageCrop\Api;
 
 use Flarum\Api\Context;
 use Flarum\Api\Schema;
-use Intervention\Image\Drivers\Imagick\Driver as ImagickDriver;
+use Intervention\Image\Drivers\Gd\Driver as GdDriver;
 use Intervention\Image\ImageManager;
 
 class ForumResourceFields
@@ -26,11 +26,11 @@ class ForumResourceFields
     public function __invoke(): array
     {
         return [
-            // Only Imagick can decode animated WebP; GD rejects it, so the
-            // crop modal flattens it to a still image instead.
+            // Core rejects animated WebP on GD, so the crop modal flattens it to
+            // a still image there instead of uploading it untouched.
             Schema\Boolean::make('fofProfileImageCropKeepsAnimatedWebp')
                 ->visible(fn (object $model, Context $context) => ! $context->getActor()->isGuest())
-                ->get(fn () => $this->imageManager->driver() instanceof ImagickDriver),
+                ->get(fn () => ! $this->imageManager->driver() instanceof GdDriver),
         ];
     }
 }

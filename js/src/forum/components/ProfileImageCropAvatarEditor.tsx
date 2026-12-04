@@ -12,14 +12,16 @@ import type User from 'flarum/common/models/User';
  */
 export default class ProfileImageCropAvatarEditor extends AvatarEditor {
   async upload(file: File): Promise<void> {
-    // Anything that isn't an image (e.g. a dropped PDF) goes straight to core,
-    // which rejects it with its usual validation message.
-    if (!(file instanceof Blob) || !file.type.startsWith('image/') || isGif(file)) return super.upload(file);
+    // Core rejects non-images with its usual validation message. A file with
+    // no type may still be an image the browser can decode, so it is cropped.
+    const notImage = !!file?.type && !file.type.startsWith('image/');
+
+    if (!(file instanceof Blob) || notImage || isGif(file)) return super.upload(file);
     if (this.loading) return;
 
     let flattensAnimation = false;
 
-    if (await isAnimatedWebp(file)) {
+    if (await isAnimatedWebp(file).catch(() => false)) {
       if (app.forum.attribute<boolean>('fofProfileImageCropKeepsAnimatedWebp')) return super.upload(file);
 
       flattensAnimation = true;
@@ -28,7 +30,7 @@ export default class ProfileImageCropAvatarEditor extends AvatarEditor {
     app.modal.show(() => import('./ProfileImageCropModal'), {
       file,
       flattensAnimation,
-      upload: (croppedFile: File) => {
+      upload: (croppedFile: File, modalIsOpen: () => boolean) => {
         // Core's `upload()` fires the request but doesn't hand back a promise,
         // so we mirror its request here to know when the upload settles —
         // reusing its `success`/`failure` handlers to keep the store in sync.
@@ -45,12 +47,13 @@ export default class ProfileImageCropAvatarEditor extends AvatarEditor {
             url: `${app.forum.attribute('apiUrl')}/users/${user.id()}/avatar`,
             serialize: (raw: unknown) => raw,
             body: data,
-            // The modal shows the error itself, so skip core's global alert.
-            errorHandler: () => {},
+            // The modal shows the error itself; once it's closed, core's alert does.
+            errorHandler: () => (modalIsOpen() ? undefined : false),
           })
           .then((response) => {
             this.success(response as object);
-            app.modal.close();
+
+            if (modalIsOpen()) app.modal.close();
           })
           .catch((error) => {
             this.failure(error);

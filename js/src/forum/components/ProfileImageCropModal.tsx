@@ -29,15 +29,14 @@ const MAX_SIZE = 512;
  * The smallest crop, in source-image pixels, that can be submitted.
  *
  * This matches core's largest avatar variant (@3x), so any permitted crop
- * yields a full `avatarSrcset`. Rather than fighting the cropper's drag
- * interactions, the floor is enforced at submit time: while the crop is too
- * small the submit button is disabled and a message explains why.
+ * yields a full `avatarSrcset`. While the crop is too small the submit button
+ * is disabled and a message explains why.
  */
 const MIN_SIZE = 300;
 
 /**
  * How far, in canvas pixels, the selection may overhang the image before it is
- * pulled back. Absorbs the cropper rounding positions to whole pixels.
+ * pulled back, to absorb floating-point error.
  */
 const TOLERANCE = 1;
 
@@ -48,10 +47,16 @@ interface Rect {
   height: number;
 }
 
+/**
+ * File types core's avatar validator accepts; anything else only uploads once
+ * the cropper has re-encoded it.
+ */
+const ACCEPTED_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/bmp'];
+
 export interface IProfileImageCropModalAttrs extends IInternalModalAttrs {
   file: File;
   flattensAnimation: boolean;
-  upload: (file: File) => Promise<void>;
+  upload: (file: File, modalIsOpen: () => boolean) => Promise<void>;
 }
 
 export default class ProfileImageCropModal extends Modal<IProfileImageCropModalAttrs> {
@@ -65,9 +70,6 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
   cropper: Cropper | null = null;
   tooSmall = false;
 
-  /**
-   * The source image's dimensions, in its own pixels.
-   */
   naturalWidth = 0;
   naturalHeight = 0;
 
@@ -76,6 +78,14 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
    * lay them out ourselves, since they briefly disagree mid-layout.
    */
   protected constrained = false;
+
+  /**
+   * Whether the last layout was measured while the modal was still scaled by
+   * its opening animation, which throws the cropper's measurements off.
+   */
+  protected laidOutMidAnimation = false;
+
+  protected removed = false;
 
   className() {
     return 'FofProfileImageCropModal Modal--small';
@@ -92,14 +102,13 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
   }
 
   onready() {
-    // The cropper measures its canvas on screen, so a layout done while the
-    // modal was still scaled by its opening animation is off; redo it now.
-    this.layout();
+    if (this.laidOutMidAnimation) this.layout();
   }
 
   onremove(vnode: Mithril.VnodeDOM<IProfileImageCropModalAttrs, this>) {
     super.onremove(vnode);
 
+    this.removed = true;
     this.destroyCropper();
 
     if (this.image) URL.revokeObjectURL(this.image);
@@ -125,7 +134,7 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
           </p>
         )}
 
-        {this.ready && this.cropper && (
+        {this.ready && this.cropper && this.canUploadOriginal() && (
           <p className="helpText">
             {app.translator.trans('fof-profile-image-crop.forum.modal.help_text', {
               disableCrop: <a onclick={this.disableCrop.bind(this)} />,
@@ -178,6 +187,9 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
 
     if (selection) {
       selection.aspectRatio = 1;
+      // Whole-pixel rounding can shave a thin image's only possible square
+      // below the minimum size.
+      selection.precise = true;
       selection.movable = true;
       selection.resizable = true;
 
@@ -191,7 +203,12 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
       image.skewable = false;
 
       image.addEventListener('transform', (event) => this.constrainImage(event as CustomEvent<{ matrix: number[] }>));
-      image.$ready().then(() => this.layout());
+      // `$ready()` settles before the image's own load handler centres it,
+      // which would then override (or be blocked by) our layout.
+      image.$ready().then(
+        () => requestAnimationFrame(() => this.layout()),
+        () => {}
+      );
     }
 
     m.redraw();
@@ -207,21 +224,20 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
     m.redraw();
   }
 
-  /**
-   * Fit the image to the canvas and select the largest square in its centre.
-   */
   protected layout() {
+    const canvas = this.cropper?.getCropperCanvas();
     const image = this.cropper?.getCropperImage();
     const selection = this.cropper?.getCropperSelection();
 
-    if (!image || !selection || !this.naturalWidth) return;
+    if (!canvas || !image || !selection || !this.naturalWidth) return;
 
+    this.laidOutMidAnimation = Math.abs(canvas.getBoundingClientRect().width - canvas.offsetWidth) > 1;
     this.constrained = false;
 
     image.$center('contain');
 
     const bounds = this.imageBounds(image.$getTransform());
-    const side = Math.floor(Math.min(bounds.width, bounds.height));
+    const side = Math.min(bounds.width, bounds.height);
 
     selection.$change(bounds.x + (bounds.width - side) / 2, bounds.y + (bounds.height - side) / 2, side, side);
 
@@ -230,8 +246,8 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
   }
 
   /**
-   * The image's rectangle in canvas coordinates under a transform matrix.
-   * The transform's origin is the image's centre.
+   * The image's rectangle in canvas coordinates. The transform's origin is the
+   * image's centre.
    */
   protected imageBounds([a, , , d, e, f]: number[]): Rect {
     const { naturalWidth: width, naturalHeight: height } = this;
@@ -245,7 +261,7 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
   }
 
   /**
-   * Keep the selection inside the image, so the crop never includes the
+   * Keep the selection inside the image, so the crop doesn't include the
    * transparent space around it.
    */
   protected constrainSelection(event: CustomEvent<Rect>) {
@@ -254,18 +270,37 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
 
     if (this.constrained && image && selection) {
       const bounds = this.imageBounds(image.$getTransform());
+      const next = event.detail;
 
-      if (!contains(bounds, event.detail)) {
+      if (!contains(bounds, next)) {
         event.preventDefault();
 
-        const side = Math.floor(Math.min(event.detail.width, event.detail.height, bounds.width, bounds.height));
+        const right = bounds.x + bounds.width;
+        const bottom = bounds.y + bounds.height;
+        let side = Math.min(next.width, next.height, bounds.width, bounds.height);
+        let { x, y } = next;
 
-        selection.$change(
-          clamp(event.detail.x, bounds.x, bounds.x + bounds.width - side),
-          clamp(event.detail.y, bounds.y, bounds.y + bounds.height - side),
-          side,
-          side
-        );
+        // A resize keeps the edges opposite the handle where they are, so stop
+        // growing at the image's edge rather than pushing those edges back.
+        if (next.width !== selection.width || next.height !== selection.height) {
+          const near = (p: number, q: number) => Math.abs(p - q) < TOLERANCE;
+          const selectionRight = selection.x + selection.width;
+          const selectionBottom = selection.y + selection.height;
+          const fromLeft = near(next.x, selection.x);
+          const fromRight = !fromLeft && near(next.x + next.width, selectionRight);
+          const fromTop = near(next.y, selection.y);
+          const fromBottom = !fromTop && near(next.y + next.height, selectionBottom);
+
+          if (fromLeft) side = Math.min(side, right - next.x);
+          if (fromRight) side = Math.min(side, selectionRight - bounds.x);
+          if (fromTop) side = Math.min(side, bottom - next.y);
+          if (fromBottom) side = Math.min(side, selectionBottom - bounds.y);
+
+          if (fromRight) x = selectionRight - side;
+          if (fromBottom) y = selectionBottom - side;
+        }
+
+        selection.$change(clamp(x, bounds.x, right - side), clamp(y, bounds.y, bottom - side), side, side);
 
         return;
       }
@@ -274,9 +309,6 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
     this.refreshSize();
   }
 
-  /**
-   * Keep the image covering the selection when it is zoomed or moved.
-   */
   protected constrainImage(event: CustomEvent<{ matrix: number[] }>) {
     const image = this.cropper?.getCropperImage();
     const selection = this.cropper?.getCropperSelection();
@@ -305,9 +337,6 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
     this.refreshSize();
   }
 
-  /**
-   * Update the size gate under the image, redrawing only when it flips.
-   */
   protected refreshSize() {
     // Change and transform events fire before the cropper applies the new
     // values, so read them once it has.
@@ -349,11 +378,25 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
    * better crop is actually possible.
    */
   cropTooSmall(): boolean {
-    if (!this.cropper || Math.min(this.naturalWidth, this.naturalHeight) < MIN_SIZE) return false;
+    const selection = this.cropper?.getCropperSelection();
+
+    if (!this.cropper) return false;
+
+    // An empty selection can't be encoded, whatever the image's size.
+    if (selection && (selection.width < 1 || selection.height < 1)) return true;
+
+    if (Math.min(this.naturalWidth, this.naturalHeight) < MIN_SIZE) return false;
 
     const size = this.cropSize();
 
     return size !== null && size < MIN_SIZE;
+  }
+
+  /**
+   * Whether core would accept the original file, so cropping can be skipped.
+   */
+  canUploadOriginal(): boolean {
+    return !this.attrs.flattensAnimation && ACCEPTED_TYPES.includes(this.attrs.file.type);
   }
 
   disableCrop() {
@@ -388,13 +431,10 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
         return this.submitFile(this.attrs.file);
       }
 
-      // Let cropper scale the crop as it renders, rather than drawing it at
-      // full resolution and downscaling it in a second pass.
-      const scale = Math.min(MAX_SIZE / selection.width, MAX_SIZE / selection.height, 1);
-      const canvas = await selection.$toCanvas({
-        width: Math.round(selection.width * scale),
-        height: Math.round(selection.height * scale),
-      });
+      // The selection is measured in canvas pixels; draw the crop at the
+      // source's own resolution, capped at MAX_SIZE, in a single pass.
+      const size = Math.max(1, Math.min(MAX_SIZE, this.cropSize() ?? MAX_SIZE));
+      const canvas = await selection.$toCanvas({ width: size, height: size });
 
       return this.submitFile(await this.canvasToFile(canvas));
     } catch (e) {
@@ -421,7 +461,7 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
 
   async submitFile(file: File) {
     try {
-      await this.attrs.upload(file);
+      await this.attrs.upload(file, () => !this.removed);
     } catch (e) {
       this.showError(e);
     }
