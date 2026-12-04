@@ -2,7 +2,8 @@ import app from 'flarum/forum/app';
 
 import AvatarEditor from 'flarum/forum/components/AvatarEditor';
 
-import { isAnimatedWebp, isGif } from '../utils/animation';
+import { animatedWebpSize, isGif } from '../utils/animation';
+import { coreAccepts } from '../utils/coreLimits';
 
 import type User from 'flarum/common/models/User';
 
@@ -20,9 +21,14 @@ export default class ProfileImageCropAvatarEditor extends AvatarEditor {
     if (this.loading) return;
 
     let flattensAnimation = false;
+    const animation = await animatedWebpSize(file).catch(() => null);
 
-    if (await isAnimatedWebp(file).catch(() => false)) {
-      if (app.forum.attribute<boolean>('fofProfileImageCropKeepsAnimatedWebp')) return super.upload(file);
+    if (animation) {
+      // Uploaded untouched only where core keeps the animation and accepts the
+      // file; otherwise cropping it to a still image is the only way it uploads.
+      const keepsAnimation = app.forum.attribute<boolean>('fofProfileImageCropKeepsAnimatedWebp');
+
+      if (keepsAnimation && coreAccepts(file, animation.width, animation.height)) return super.upload(file);
 
       flattensAnimation = true;
     }

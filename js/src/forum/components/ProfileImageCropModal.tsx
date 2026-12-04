@@ -8,6 +8,8 @@ import extractText from 'flarum/common/utils/extractText';
 
 import Cropper from 'cropperjs';
 
+import { coreAccepts } from '../utils/coreLimits';
+
 import type Mithril from 'mithril';
 
 /**
@@ -26,19 +28,17 @@ import type Mithril from 'mithril';
 const MAX_SIZE = 512;
 
 /**
- * The smallest crop, in source-image pixels, that can be submitted.
- *
- * This matches core's largest avatar variant (@3x), so any permitted crop
- * yields a full `avatarSrcset`. While the crop is too small the submit button
- * is disabled and a message explains why.
+ * The smallest crop, in source-image pixels, that can be submitted from a
+ * source big enough to allow it: core's largest avatar variant (@3x), so the
+ * crop yields a full `avatarSrcset`.
  */
 const MIN_SIZE = 300;
 
 /**
- * How far, in canvas pixels, the selection may overhang the image before it is
- * pulled back, to absorb floating-point error.
+ * Floating-point slack, in canvas pixels, when checking the selection is
+ * inside the image. Far below one source pixel even for large photos.
  */
-const TOLERANCE = 1;
+const EPSILON = 0.01;
 
 interface Rect {
   x: number;
@@ -46,12 +46,6 @@ interface Rect {
   width: number;
   height: number;
 }
-
-/**
- * File types core's avatar validator accepts; anything else only uploads once
- * the cropper has re-encoded it.
- */
-const ACCEPTED_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/bmp'];
 
 export interface IProfileImageCropModalAttrs extends IInternalModalAttrs {
   file: File;
@@ -86,6 +80,12 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
   protected laidOutMidAnimation = false;
 
   protected removed = false;
+  protected closing = false;
+
+  /**
+   * The cropper handle being dragged, e.g. `se-resize` or `move`.
+   */
+  protected action: string | null = null;
 
   className() {
     return 'FofProfileImageCropModal Modal--small';
@@ -103,6 +103,12 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
 
   onready() {
     if (this.laidOutMidAnimation) this.layout();
+  }
+
+  hide() {
+    this.closing = true;
+
+    super.hide();
   }
 
   onremove(vnode: Mithril.VnodeDOM<IProfileImageCropModalAttrs, this>) {
@@ -173,17 +179,24 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
 
     this.ready = true;
 
-    // Read the source dimensions here, while we still have the original <img>:
-    // cropper replaces it with its own element on initialisation.
+    // Read the source dimensions from the original <img>, which cropper hides
+    // behind its own element on initialisation.
     this.naturalWidth = target.naturalWidth;
     this.naturalHeight = target.naturalHeight;
+
+    // An image with no intrinsic size (e.g. an SVG without one) can't be cropped.
+    if (!this.naturalWidth || !this.naturalHeight) return this.loadFailed();
 
     this.cropper = new Cropper(target, {
       container: target.parentElement!,
     });
 
+    const canvas = this.cropper.getCropperCanvas();
     const image = this.cropper.getCropperImage();
     const selection = this.cropper.getCropperSelection();
+
+    canvas?.addEventListener('actionstart', (event) => (this.action = (event as CustomEvent<{ action: string }>).detail.action));
+    canvas?.addEventListener('actionend', () => (this.action = null));
 
     if (selection) {
       selection.aspectRatio = 1;
@@ -203,11 +216,11 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
       image.skewable = false;
 
       image.addEventListener('transform', (event) => this.constrainImage(event as CustomEvent<{ matrix: number[] }>));
-      // `$ready()` settles before the image's own load handler centres it,
+      // `$ready()` can settle before the image's own load handler centres it,
       // which would then override (or be blocked by) our layout.
       image.$ready().then(
         () => requestAnimationFrame(() => this.layout()),
-        () => {}
+        () => this.loadFailed()
       );
     }
 
@@ -215,6 +228,8 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
   }
 
   loadFailed() {
+    this.destroyCropper();
+    this.ready = false;
     this.failed = true;
     this.alertAttrs = {
       type: 'error',
@@ -275,32 +290,9 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
       if (!contains(bounds, next)) {
         event.preventDefault();
 
-        const right = bounds.x + bounds.width;
-        const bottom = bounds.y + bounds.height;
-        let side = Math.min(next.width, next.height, bounds.width, bounds.height);
-        let { x, y } = next;
+        const fitted = fitSquare(next, selection, bounds, this.action);
 
-        // A resize keeps the edges opposite the handle where they are, so stop
-        // growing at the image's edge rather than pushing those edges back.
-        if (next.width !== selection.width || next.height !== selection.height) {
-          const near = (p: number, q: number) => Math.abs(p - q) < TOLERANCE;
-          const selectionRight = selection.x + selection.width;
-          const selectionBottom = selection.y + selection.height;
-          const fromLeft = near(next.x, selection.x);
-          const fromRight = !fromLeft && near(next.x + next.width, selectionRight);
-          const fromTop = near(next.y, selection.y);
-          const fromBottom = !fromTop && near(next.y + next.height, selectionBottom);
-
-          if (fromLeft) side = Math.min(side, right - next.x);
-          if (fromRight) side = Math.min(side, selectionRight - bounds.x);
-          if (fromTop) side = Math.min(side, bottom - next.y);
-          if (fromBottom) side = Math.min(side, selectionBottom - bounds.y);
-
-          if (fromRight) x = selectionRight - side;
-          if (fromBottom) y = selectionBottom - side;
-        }
-
-        selection.$change(clamp(x, bounds.x, right - side), clamp(y, bounds.y, bottom - side), side, side);
+        selection.$change(fitted.x, fitted.y, fitted.width, fitted.height);
 
         return;
       }
@@ -383,7 +375,7 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
     if (!this.cropper) return false;
 
     // An empty selection can't be encoded, whatever the image's size.
-    if (selection && (selection.width < 1 || selection.height < 1)) return true;
+    if (selection && (selection.width <= 0 || selection.height <= 0)) return true;
 
     if (Math.min(this.naturalWidth, this.naturalHeight) < MIN_SIZE) return false;
 
@@ -392,11 +384,8 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
     return size !== null && size < MIN_SIZE;
   }
 
-  /**
-   * Whether core would accept the original file, so cropping can be skipped.
-   */
   canUploadOriginal(): boolean {
-    return !this.attrs.flattensAnimation && ACCEPTED_TYPES.includes(this.attrs.file.type);
+    return !this.attrs.flattensAnimation && coreAccepts(this.attrs.file, this.naturalWidth, this.naturalHeight);
   }
 
   disableCrop() {
@@ -432,7 +421,7 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
       }
 
       // The selection is measured in canvas pixels; draw the crop at the
-      // source's own resolution, capped at MAX_SIZE, in a single pass.
+      // source's own resolution, capped at MAX_SIZE.
       const size = Math.max(1, Math.min(MAX_SIZE, this.cropSize() ?? MAX_SIZE));
       const canvas = await selection.$toCanvas({ width: size, height: size });
 
@@ -461,7 +450,7 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
 
   async submitFile(file: File) {
     try {
-      await this.attrs.upload(file, () => !this.removed);
+      await this.attrs.upload(file, () => !this.removed && !this.closing);
     } catch (e) {
       this.showError(e);
     }
@@ -485,13 +474,58 @@ export default class ProfileImageCropModal extends Modal<IProfileImageCropModalA
 
 function contains(outer: Rect, inner: Rect): boolean {
   return (
-    inner.x >= outer.x - TOLERANCE &&
-    inner.y >= outer.y - TOLERANCE &&
-    inner.x + inner.width <= outer.x + outer.width + TOLERANCE &&
-    inner.y + inner.height <= outer.y + outer.height + TOLERANCE
+    inner.x >= outer.x - EPSILON &&
+    inner.y >= outer.y - EPSILON &&
+    inner.x + inner.width <= outer.x + outer.width + EPSILON &&
+    inner.y + inner.height <= outer.y + outer.height + EPSILON
   );
 }
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
+}
+
+/**
+ * Which part of the current selection a change keeps in place along one axis:
+ * its start edge, its end edge, or (for a side handle) its midpoint. Cropper
+ * keeps the perpendicular midpoint fixed when a side handle resizes a square.
+ */
+type Anchor = 'start' | 'end' | 'middle';
+
+/**
+ * Fit a proposed square selection inside the image. A resize keeps whatever
+ * the dragged handle anchors and stops growing at the image's edge; anything
+ * else (a move or a new selection) is slid back inside.
+ */
+function fitSquare(next: Rect, current: Rect, bounds: Rect, action: string | null): Rect {
+  const handle = action?.endsWith('-resize') ? action.slice(0, -'-resize'.length) : null;
+  let side = Math.min(next.width, next.height, bounds.width, bounds.height);
+  let x = next.x;
+  let y = next.y;
+
+  if (handle) {
+    const horizontal: Anchor = handle.includes('e') ? 'start' : handle.includes('w') ? 'end' : 'middle';
+    const vertical: Anchor = handle.includes('s') ? 'start' : handle.includes('n') ? 'end' : 'middle';
+    const along = (anchor: Anchor, start: number, length: number, min: number, max: number) => {
+      const middle = start + length / 2;
+
+      return {
+        room: anchor === 'start' ? max - start : anchor === 'end' ? start + length - min : 2 * Math.min(middle - min, max - middle),
+        place: (size: number) => (anchor === 'start' ? start : anchor === 'end' ? start + length - size : middle - size / 2),
+      };
+    };
+    const h = along(horizontal, current.x, current.width, bounds.x, bounds.x + bounds.width);
+    const v = along(vertical, current.y, current.height, bounds.y, bounds.y + bounds.height);
+
+    side = Math.min(side, h.room, v.room);
+    x = h.place(side);
+    y = v.place(side);
+  }
+
+  return {
+    x: clamp(x, bounds.x, bounds.x + bounds.width - side),
+    y: clamp(y, bounds.y, bounds.y + bounds.height - side),
+    width: side,
+    height: side,
+  };
 }

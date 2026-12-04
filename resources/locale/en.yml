@@ -1,7 +1,7 @@
 fof-profile-image-crop:
   forum:
     modal:
-      animation_flattened: Animated WebP images aren't supported here, so your avatar will be a still image.
+      animation_flattened: This animation can't be kept, so your avatar will be a still image.
       crop_too_small: The selected area is too small — select at least {size}×{size} pixels for a sharp avatar.
 
       error:
